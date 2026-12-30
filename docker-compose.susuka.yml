@@ -1,0 +1,112 @@
+# SUSUKA overlay. Layer it over the base and Docker Desktop files; .env sets
+# COMPOSE_FILE so plain `docker compose ...` already does that:
+#
+#   docker-compose.yml : docker-compose.desktop.yml : docker-compose.susuka.yml
+#
+# Runbook: SUSUKA_AI/docs/artex/standup-runbook.md. Tracked upstream files stay
+# untouched; everything SUSUKA needs is in this file and in susuka/.
+services:
+  # --- Task workspaces on Docker Desktop --------------------------------------
+  # docker-compose.desktop.yml moves the panel's /app/data into a named volume,
+  # but the base file still gives the runner ./data/tasks on the host, so panel
+  # and workers would see different workspaces. Mount the same volume into the
+  # runner. Modelled on upstream's docker-compose.orbstack.yml (post-v0.7.2);
+  # drop this block if a later pin ships an equivalent fix for Docker Desktop.
+  artex-data-init:
+    image: postgres:16-alpine@sha256:f2f98726820d0342055351c6e9d36e705f5bfffb3dd53ff556325114b08afb6d
+    entrypoint: ["/bin/sh", "-c"]
+    command: ["mkdir -p /data/tasks /data/egress-audit"]
+    user: "0:0"
+    read_only: true
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    network_mode: none
+    volumes:
+      - data:/data
+    restart: "no"
+
+  artex-runner:
+    depends_on:
+      artex-data-init:
+        condition: service_completed_successfully
+    volumes:
+      - type: volume
+        source: data
+        target: /app/data/tasks
+        volume:
+          subpath: tasks
+      - type: volume
+        source: data
+        target: /app/data/egress-audit
+        volume:
+          subpath: egress-audit
+    environment:
+      ARTEX_HOST_WORKSPACE_ROOT: /var/lib/docker/volumes/${COMPOSE_PROJECT_NAME:?set COMPOSE_PROJECT_NAME in .env}_data/_data/tasks
+      ARTEX_HOST_AUDIT_ROOT: /var/lib/docker/volumes/${COMPOSE_PROJECT_NAME}_data/_data/egress-audit
+      ARTEX_HOST_KEYS_ROOT: /var/lib/docker/volumes/${COMPOSE_PROJECT_NAME}_keys/_data
+
+  # --- Lab target -------------------------------------------------------------
+  # The only thing ARTEX may test. Deliberately weak, synthetic data only.
+  # Put exactly 10.231.77.10 in the ARTEX scope: never the host or a whole subnet,
+  # which would open this machine's other services to the agent.
+  lab-target:
+    build:
+      context: ./susuka/lab
+    image: susuka-lab:local
+    entrypoint: ["/srv/entrypoint.sh"]
+    read_only: true
+    tmpfs:
+      - /run
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    cap_add:
+      # For the entrypoint's outbound firewall; all dropped before the app runs.
+      - NET_ADMIN
+      - SETUID
+      - SETGID
+      - SETPCAP
+    ports:
+      # So the operator can look at the target in a browser on this machine.
+      - "127.0.0.1:18099:8080"
+    networks:
+      lab-net:
+        ipv4_address: 10.231.77.10
+    healthcheck:
+      test: ["CMD", "python", "-I", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=3)"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+
+  # --- Webhook sink (development only) ----------------------------------------
+  # A second webhook destination that prints what ARTEX sends, for fixtures.
+  # Reachable by the panel only; read it with `docker compose logs webhook-sink`.
+  webhook-sink:
+    image: susuka-lab:local
+    pull_policy: never
+    depends_on:
+      lab-target:
+        condition: service_started
+    command: ["python", "-I", "/srv/sink.py"]
+    user: "10001:10001"
+    read_only: true
+    security_opt:
+      - "no-new-privileges:true"
+    cap_drop:
+      - ALL
+    restart: unless-stopped
+
+networks:
+  lab-net:
+    driver: bridge
+    driver_opts:
+      # Other bridge networks (ARTEX's egress and panel networks) may reach the
+      # published port directly by IP; nothing else is exposed.
+      com.docker.network.bridge.gateway_mode_ipv4: routed
+    ipam:
+      config:
+        - subnet: 10.231.77.0/24
